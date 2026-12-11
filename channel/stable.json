@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "target": "qubit-esp32s3-16mb-v1",
-  "version": "1.0.1",
-  "size": 1079296,
-  "sha256": "43ba56cd0e1299b1ec7cf4d43c37eae1ead7af9d4a761291f66f59f3e0820ccf",
+  "version": "1.0.2",
+  "size": 1079952,
+  "sha256": "20efaa8141eb2f83876fd94603098351dddc2c11c1f2ba0a5977a7ec00d60ddc",
   "apps": [
     {
       "id": "stopwatch",
