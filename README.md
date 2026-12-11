@@ -11,7 +11,7 @@
 Установите [ESP-IDF 5.5.2](https://github.com/espressif/esp-idf/releases/tag/v5.5.2) с поддержкой ESP32‑S3 и откройте его терминал. В Windows используйте короткий путь к SDK и проекту.
 
     idf.py set-target esp32s3
-    idf.py -D QUBIT_VERSION=1.0.1 -D QUBIT_STOPWATCH=ON build
+    idf.py -D QUBIT_VERSION=1.0.2 -D QUBIT_STOPWATCH=ON build
 
 Для чистой платы с 16 МБ используйте USB-установку из инструкции. После этого запускайте обновление из магазина. Системный каталог загружается с ветки main этого репозитория.
 

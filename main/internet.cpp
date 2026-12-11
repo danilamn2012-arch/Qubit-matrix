@@ -4,6 +4,7 @@
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_netif_sntp.h"
 #include "esp_ota_ops.h"
 #include "mbedtls/sha256.h"
@@ -23,6 +24,7 @@ constexpr char agent[] = "QubitMatrix/1.0 (https://github.com/danilamn2012-arch/
 using Reader = std::function<bool(const char *, size_t)>;
 
 struct Transfer {
+    esp_err_t error = ESP_FAIL;
     int code = 0;
     bool ok = false, writeError = false;
     size_t limit = 0;
@@ -84,6 +86,8 @@ Transfer http(const std::string &url, const std::string &body, const std::string
     config.disable_auto_redirect = true;
     config.timeout_ms = 27000;
     config.buffer_size = 4096;
+    // GitHub release redirects carry signed query strings longer than the default TX buffer.
+    config.buffer_size_tx = static_cast<int>(std::max<size_t>(DEFAULT_HTTP_BUF_SIZE, url.size() + 256));
     auto handle = esp_http_client_init(&config);
     if (!handle) return transfer;
     esp_http_client_set_header(handle, "Accept-Encoding", "identity");
@@ -96,7 +100,8 @@ Transfer http(const std::string &url, const std::string &body, const std::string
         const auto bearer = "Bearer " + key;
         esp_http_client_set_header(handle, "Authorization", bearer.c_str());
     }
-    transfer.ok = esp_http_client_perform(handle) == ESP_OK && !transfer.writeError &&
+    transfer.error = esp_http_client_perform(handle);
+    transfer.ok = transfer.error == ESP_OK && !transfer.writeError &&
                   esp_http_client_is_complete_data_received(handle);
     transfer.code = esp_http_client_get_status_code(handle);
     esp_http_client_cleanup(handle);
@@ -378,9 +383,15 @@ Result downloadUpdate(const Catalog &catalog, const std::function<void(int)> &pr
     mbedtls_sha256_free(&digest);
     char hex[65]{};
     for (size_t i = 0; i < sizeof hash; ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
-    if (!transfer.ok || transfer.code != 200 || total != catalog.size || !hashed || catalog.sha256 != hex) {
+    const bool checksumMatches = hashed && catalog.sha256 == hex;
+    if (!transfer.ok || transfer.code != 200 || total != catalog.size || !checksumMatches) {
         esp_ota_abort(handle);
-        result.error = "Обновление не проверено";
+        ESP_LOGW("qubit-ota", "HTTP %d, %s, bytes %zu/%zu, write error %d, SHA-256 match %d",
+            transfer.code, esp_err_to_name(transfer.error), total, catalog.size, transfer.writeError, checksumMatches);
+        if (transfer.code > 0 && transfer.code != 200) result.error = "Обновление: HTTP " + std::to_string(transfer.code);
+        else if (transfer.writeError) result.error = "Ошибка записи образа";
+        else if (!transfer.ok || total != catalog.size) result.error = "Загрузка прервана";
+        else result.error = "Ошибка SHA-256";
         return result;
     }
     if (esp_ota_end(handle) != ESP_OK) {
