@@ -1,14 +1,26 @@
 {
   "schema": 1,
   "target": "qubit-esp32s3-16mb-v1",
-  "version": "1.0.2",
-  "size": 1079952,
-  "sha256": "20efaa8141eb2f83876fd94603098351dddc2c11c1f2ba0a5977a7ec00d60ddc",
+  "version": "1.0.3",
+  "size": 1086400,
+  "sha256": "92d4808120764e9cc0c6d5a1584de53552fa95573eb13da170925acbfd02b3e6",
   "apps": [
     {
       "id": "stopwatch",
       "name": "Секундомер",
       "summary": "Запуск, пауза и сброс. Сохраняет время при выходе."
+    },
+    {
+      "id": "calculator",
+      "name": "Калькулятор",
+      "summary": "Четыре арифметических действия и десятичные числа."
+    }
+  ],
+  "history": [
+    {
+      "version": "1.0.2",
+      "size": 1079952,
+      "sha256": "20efaa8141eb2f83876fd94603098351dddc2c11c1f2ba0a5977a7ec00d60ddc"
     }
   ]
 }
