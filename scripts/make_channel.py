@@ -50,7 +50,7 @@ def main():
         "sha256": hashlib.sha256(image).hexdigest(),
         "apps": apps,
     }
-    args.output.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"{args.output}  {len(image)} bytes  SHA-256 {catalog['sha256']}")
 
 
