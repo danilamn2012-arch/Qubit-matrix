@@ -32,6 +32,14 @@ std::string readString(nvs_handle_t handle, const char *name, size_t max) {
 bool writeString(nvs_handle_t handle, const char *name, const std::string &value) {
     return handle && nvs_set_str(handle, name, value.c_str()) == ESP_OK && nvs_commit(handle) == ESP_OK;
 }
+bool eraseKey(nvs_handle_t handle, const char *name) {
+    if (!handle) return false;
+    const auto erased = nvs_erase_key(handle, name);
+    return erased == ESP_ERR_NVS_NOT_FOUND || (erased == ESP_OK && nvs_commit(handle) == ESP_OK);
+}
+bool eraseNamespace(nvs_handle_t handle) {
+    return handle && nvs_erase_all(handle) == ESP_OK && nvs_commit(handle) == ESP_OK;
+}
 void wifiEvent(void *, esp_event_base_t base, int32_t id, void *) {
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(wifiState, gotIp);
@@ -44,9 +52,27 @@ void wifiEvent(void *, esp_event_base_t base, int32_t id, void *) {
 
 bool Storage::open() {
     if (nvs_flash_init_partition(storagePartition) != ESP_OK) return false;
-    return nvs_open_from_partition(storagePartition, "config", NVS_READWRITE, &config_) == ESP_OK &&
-           nvs_open_from_partition(storagePartition, "defaults", NVS_READWRITE, &defaults_) == ESP_OK &&
-           nvs_open_from_partition(storagePartition, "apps", NVS_READWRITE, &apps_) == ESP_OK;
+    if (nvs_open_from_partition(storagePartition, "config", NVS_READWRITE, &config_) != ESP_OK ||
+        nvs_open_from_partition(storagePartition, "defaults", NVS_READWRITE, &defaults_) != ESP_OK ||
+        nvs_open_from_partition(storagePartition, "apps", NVS_READWRITE, &apps_) != ESP_OK ||
+        nvs_open_from_partition(storagePartition, "maintenance", NVS_READWRITE, &maintenance_) != ESP_OK)
+        return false;
+    return finishFactoryReset();
+}
+bool Storage::requestFactoryReset(int panel) {
+    if (!maintenance_ || !defaults_) return false;
+    return nvs_set_i32(defaults_, "oled_panel", std::clamp(panel, 0, 3)) == ESP_OK &&
+           nvs_commit(defaults_) == ESP_OK &&
+           nvs_set_u8(maintenance_, "factory_reset", 1) == ESP_OK &&
+           nvs_commit(maintenance_) == ESP_OK;
+}
+bool Storage::finishFactoryReset() {
+    uint8_t requested = 0;
+    const auto read = nvs_get_u8(maintenance_, "factory_reset", &requested);
+    if (read == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (read != ESP_OK) return false;
+    if (requested != 1) return eraseKey(maintenance_, "factory_reset");
+    return eraseNamespace(config_) && eraseNamespace(apps_) && eraseKey(maintenance_, "factory_reset");
 }
 
 std::string Storage::defaultKey() {
@@ -54,6 +80,9 @@ std::string Storage::defaultKey() {
 }
 Settings Storage::loadSettings() {
     Settings settings;
+    int32_t factoryPanel = 0;
+    if (defaults_ && nvs_get_i32(defaults_, "oled_panel", &factoryPanel) == ESP_OK)
+        settings.panel = std::clamp(static_cast<int>(factoryPanel), 0, 3);
     auto value = readString(config_, "settings", 8192);
     auto doc = parse(value);
     if (!cJSON_IsObject(doc.get())) {
@@ -67,7 +96,7 @@ Settings Storage::loadSettings() {
     settings.model = field(doc.get(), "model");
     if (!validProvider(settings.url)) { settings.url = defaultUrl; settings.key = defaultKey(); }
     if (settings.model.empty()) settings.model = defaultModel;
-    settings.panel = std::clamp(number(doc.get(), "panel", 0), 0, 3);
+    settings.panel = std::clamp(number(doc.get(), "panel", settings.panel), 0, 3);
     settings.brightness = std::clamp(number(doc.get(), "brightness", 65), 0, 100);
     auto *apps = get(doc.get(), "installed");
     const cJSON *item = nullptr;
@@ -77,6 +106,8 @@ Settings Storage::loadSettings() {
     }
     settings.pendingApp = field(doc.get(), "pendingApp");
     settings.pendingVersion = field(doc.get(), "pendingVersion");
+    settings.pendingRemoval = field(doc.get(), "pendingRemoval");
+    if (!validId(settings.pendingRemoval)) settings.pendingRemoval.clear();
     return settings;
 }
 bool Storage::saveSettings(const Settings &settings) {
@@ -92,6 +123,7 @@ bool Storage::saveSettings(const Settings &settings) {
     for (const auto &id : settings.installed) cJSON_AddItemToArray(apps, cJSON_CreateString(id.c_str()));
     put(doc.get(), "pendingApp", settings.pendingApp);
     put(doc.get(), "pendingVersion", settings.pendingVersion);
+    put(doc.get(), "pendingRemoval", settings.pendingRemoval);
     auto encoded = stringify(doc.get());
     return !encoded.empty() && writeString(config_, "settings", encoded);
 }
@@ -144,6 +176,10 @@ bool Storage::saveAppData(const std::string &id, const std::string &value) {
 }
 std::string Storage::appData(const std::string &id) {
     return validId(id) ? readString(apps_, id.c_str(), 2048) : std::string{};
+}
+
+bool Storage::eraseAppData(const std::string &id) {
+    return validId(id) && eraseKey(apps_, id.c_str());
 }
 
 bool Worker::start() {

@@ -4,6 +4,46 @@ import json
 from pathlib import Path
 import re
 
+VERSION = re.compile(r"(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){2}")
+TARGET = "qubit-esp32s3-16mb-v1"
+MIN_OTA_VERSION = (1, 0, 2)
+MAX_HISTORY = 16
+
+
+def version_key(value: str) -> tuple[int, ...]:
+    if not isinstance(value, str) or not VERSION.fullmatch(value):
+        raise ValueError("Use MAJOR.MINOR.PATCH with values 0–999")
+    return tuple(map(int, value.split(".")))
+
+
+def previous_releases(path: Path, latest: tuple[int, ...]) -> list[dict]:
+    if not path.exists():
+        return []
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(previous, dict) or previous.get("schema") != 1 or previous.get("target") != TARGET:
+        raise ValueError("The previous catalog is incompatible")
+    history = previous.get("history", [])
+    if not isinstance(history, list):
+        raise ValueError("The previous catalog contains an invalid history")
+    releases = {}
+    for item in [previous, *history]:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid history record")
+        version = item.get("version")
+        key = version_key(version)
+        if key < MIN_OTA_VERSION or key >= latest:
+            continue
+        size, digest = item.get("size"), item.get("sha256")
+        if type(size) is not int or not 32768 <= size <= 0x300000:
+            raise ValueError(f"Invalid OTA size for {version}")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError(f"Invalid OTA digest for {version}")
+        fields = {"version": version, "size": size, "sha256": digest}
+        if key in releases and releases[key] != fields:
+            raise ValueError(f"Conflicting release records for {version}")
+        releases[key] = fields
+    return [releases[key] for key in sorted(releases, reverse=True)[:MAX_HISTORY]]
+
 
 def descriptor_string(binary: bytes, offset: int) -> str:
     return binary[offset:offset + 32].split(b"\0", 1)[0].decode("ascii")
@@ -15,11 +55,16 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--apps", type=Path, default=Path("channel/apps.json"))
     parser.add_argument("--output", type=Path, default=Path("channel/stable.json"))
+    parser.add_argument("--previous", type=Path, default=Path("channel/stable.json"))
     args = parser.parse_args()
-    version = r"(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){2}"
+    try:
+        version = version_key(args.version)
+        if version < MIN_OTA_VERSION:
+            raise ValueError("The minimum supported OTA release is 1.0.2")
+        history = previous_releases(args.previous, version)
+    except ValueError as error:
+        parser.error(str(error))
     image = args.image.read_bytes()
-    if not re.fullmatch(version, args.version):
-        parser.error("Use MAJOR.MINOR.PATCH with values 0–999")
     if len(image) < 32768 or len(image) > 0x300000 or image[0] != 0xE9:
         parser.error("The image must be an ESP application no larger than the OTA slot")
     if image[0x20:0x24] != bytes.fromhex("3254cdab"):
@@ -44,11 +89,12 @@ def main():
         seen.add(app_id)
     catalog = {
         "schema": 1,
-        "target": "qubit-esp32s3-16mb-v1",
+        "target": TARGET,
         "version": args.version,
         "size": len(image),
         "sha256": hashlib.sha256(image).hexdigest(),
         "apps": apps,
+        "history": history,
     }
     args.output.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"{args.output}  {len(image)} bytes  SHA-256 {catalog['sha256']}")

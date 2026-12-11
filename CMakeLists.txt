@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-set(QUBIT_VERSION "1.0.2" CACHE STRING "Qubit Matrix release version")
+set(QUBIT_VERSION "1.0.3" CACHE STRING "Qubit Matrix release version")
 option(QUBIT_STOPWATCH "Include the Stopwatch storefront app" ON)
 set(PROJECT_VER "${QUBIT_VERSION}")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)

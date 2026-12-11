@@ -1,17 +1,18 @@
 #include "native_apps.hpp"
-#include <array>
 
 namespace qubit {
 #ifdef QUBIT_STOPWATCH
 std::unique_ptr<NativeApp> createStopwatch();
 #endif
+std::unique_ptr<NativeApp> createCalculator();
 
 std::span<const NativeSpec> nativeApps() {
+    static constexpr NativeSpec list[] = {
 #ifdef QUBIT_STOPWATCH
-    static constexpr NativeSpec list[] = {{"stopwatch", "Секундомер", createStopwatch}};
-#else
-    static constexpr std::array<NativeSpec, 0> list{};
+        {"stopwatch", "Секундомер", createStopwatch},
 #endif
+        {"calculator", "Калькулятор", createCalculator},
+    };
     return list;
 }
 const NativeSpec *findApp(const std::string &id) {

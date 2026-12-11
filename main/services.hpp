@@ -17,7 +17,7 @@ struct Settings {
     std::string ssid, password, url = defaultUrl, key, model = defaultModel;
     int panel = 0, brightness = 65;
     std::vector<std::string> installed;
-    std::string pendingApp, pendingVersion;
+    std::string pendingApp, pendingVersion, pendingRemoval;
 };
 
 struct Source {
@@ -30,9 +30,13 @@ struct Message {
 };
 
 struct AppOffer { std::string id, name, summary; };
-struct Catalog {
+struct FirmwareRelease {
     std::string version, sha256;
     size_t size = 0;
+};
+struct Catalog {
+    FirmwareRelease latest;
+    std::vector<FirmwareRelease> history;
     std::vector<AppOffer> apps;
 };
 struct Network { std::string ssid; bool locked; };
@@ -53,8 +57,11 @@ public:
     std::string defaultKey();
     bool saveAppData(const std::string &id, const std::string &value);
     std::string appData(const std::string &id);
+    bool eraseAppData(const std::string &id);
+    bool requestFactoryReset(int panel);
 private:
-    nvs_handle_t config_{}, defaults_{}, apps_{};
+    bool finishFactoryReset();
+    nvs_handle_t config_{}, defaults_{}, apps_{}, maintenance_{};
 };
 
 class Worker {
@@ -75,7 +82,9 @@ bool validProvider(const std::string &url);
 std::string origin(const std::string &url);
 Result askModel(const Settings &settings, const std::vector<Message> &messages, bool manualWiki);
 Result readCatalog();
-Result downloadUpdate(const Catalog &catalog, const std::function<void(int)> &progress);
+enum class UpdatePolicy { UpgradeOnly, AllowOlder };
+Result downloadUpdate(const FirmwareRelease &release, UpdatePolicy policy,
+                      const std::function<void(int)> &progress);
 std::string firmwareVersion();
 bool validId(const std::string &id);
 bool newerVersion(const std::string &candidate, const std::string &current);

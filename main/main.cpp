@@ -27,7 +27,7 @@ constexpr std::string_view keyboardLayouts[] = {
     "!\"#$%&'()*+,-./:;<=>?@[\\]^_{}~|\x60"
 };
 enum class Page { Home, Settings, Wifi, Networks, Api, Display, Chat, ChatMenu, Sources, Source,
-                  Keyboard, Store, Offer, Confirm, Native };
+                  Keyboard, Store, Offer, Confirm, Native, Versions, Installed };
 enum class Edit { Network, Password, Url, Key, Model, Message, Wiki };
 
 std::vector<std::string> chars(std::string_view text) {
@@ -63,7 +63,11 @@ private:
     void connect(std::string ssid, std::string pass, bool save);
     void reloadStore();
     void install(const AppOffer &offer);
-    void update(std::string pending);
+    void removeApp(const std::string &id, Page parent);
+    bool completeRemoval();
+    void factoryReset();
+    void restart();
+    void update(FirmwareRelease release, UpdatePolicy policy, std::string pending = {});
     void sendChat(bool wiki);
     void chatLines();
     std::vector<const NativeSpec *> homeApps() const;
@@ -129,7 +133,8 @@ void System::start() {
     ESP_LOGI(tag, "QUBIT READY version=%s slot=%s oled=0x%02x storage=%d wifi=%d api_key=%d apps=%u",
         firmwareVersion().c_str(), running->label, display_.address(), healthy_, netReady_,
         !settings_.key.empty(), unsigned(nativeApps().size()));
-    if (!healthy_) tell("Ошибка памяти");
+    if (healthy_) completeRemoval();
+    else tell("Ошибка памяти");
 }
 
 void System::loop() {
@@ -259,7 +264,9 @@ void System::redraw() {
         list("Qubit Matrix", titles);
         break;
     }
-    case Page::Settings: list("Настройки", {"Wi-Fi", "Модель и API", "Дисплей", "Версия " + firmwareVersion()}); break;
+    case Page::Settings:
+        list("Настройки", {"Wi-Fi", "Модель и API", "Дисплей", "Версия " + firmwareVersion(), "Заводской сброс"});
+        break;
     case Page::Wifi: list("Wi-Fi", {"Найти сети", "Ввести имя сети", "Переподключиться",
                                     settings_.ssid.empty() ? "Сеть не выбрана" : settings_.ssid}); break;
     case Page::Networks: {
@@ -310,10 +317,32 @@ void System::redraw() {
     case Page::Store: {
         std::vector<std::string> names;
         if (haveCatalog_) {
-            names.push_back(newerVersion(catalog_.version, firmwareVersion()) ? "Обновить систему" : "Версия " + firmwareVersion());
+            names.emplace_back("Версии системы");
             for (const auto &app : catalog_.apps) names.push_back((installed(app.id) ? "+ " : "") + app.name);
         } else names.push_back(busy_ ? "Загрузка..." : "Загрузить каталог");
+        names.emplace_back("Установленные");
         list("Магазин", names);
+        break;
+    }
+    case Page::Versions: {
+        const auto running = firmwareVersion();
+        std::vector<std::string> versions;
+        auto add = [&](const FirmwareRelease &release) {
+            versions.push_back(release.version + (release.version == running ? " (текущая)" : ""));
+        };
+        add(catalog_.latest);
+        for (const auto &release : catalog_.history) add(release);
+        list("Версии системы", versions);
+        break;
+    }
+    case Page::Installed: {
+        std::vector<std::string> names;
+        for (const auto &id : settings_.installed) {
+            const auto *app = findApp(id);
+            names.push_back(app ? app->name : id);
+        }
+        if (names.empty()) names.emplace_back("Список пуст");
+        list("Установленные", names);
         break;
     }
     case Page::Offer: {
@@ -325,7 +354,7 @@ void System::redraw() {
         for (size_t i = 0; i < std::min<size_t>(3, lines.size()); ++i)
             canvas_.text(3, 15 + i * 8, lines[i], 20);
         canvas_.roundBox(2, 45, 122, 16, true);
-        canvas_.center(2, 49, 122, installed(offerId_) ? "Убрать из меню" : "Установить", false);
+        canvas_.center(2, 49, 122, installed(offerId_) ? "Удалить" : "Установить", false);
         break;
     }
     case Page::Confirm: {
@@ -373,7 +402,7 @@ void System::back() {
     case Page::Sources: go(Page::ChatMenu); break;
     case Page::Source: go(Page::Sources); break;
     case Page::Confirm: go(parent_); confirm_ = {}; break;
-    case Page::Offer: go(Page::Store); break;
+    case Page::Offer: case Page::Versions: case Page::Installed: go(Page::Store); break;
     case Page::Keyboard:
         if (edit_ == Edit::Message || edit_ == Edit::Wiki) draft_ = entry_;
         go(parent_);
@@ -404,12 +433,13 @@ void System::press(char key, int64_t now) {
         break;
     }
     case Page::Settings:
-        moveList(key, 4);
+        moveList(key, 5);
         if (key == '5') {
             if (position_ == 0) go(Page::Wifi);
             else if (position_ == 1) go(Page::Api);
             else if (position_ == 2) go(Page::Display);
-            else { go(Page::Store); reloadStore(); }
+            else if (position_ == 3) { go(Page::Store); reloadStore(); }
+            else confirm("Стереть Wi-Fi, историю и данные приложений?", Page::Settings, [this] { factoryReset(); });
         }
         break;
     case Page::Wifi:
@@ -490,16 +520,34 @@ void System::press(char key, int64_t now) {
         if (key == '8' || key == '6') offset_ = std::min(std::max(0, int(detailLines_.size()) - 6), offset_ + 1);
         break;
     case Page::Keyboard: keyboard(key); break;
-    case Page::Store:
+    case Page::Store: {
         if (key == 'D') { reloadStore(); break; }
-        moveList(key, haveCatalog_ ? 1 + catalog_.apps.size() : 1);
+        const int installedRow = 1 + (haveCatalog_ ? static_cast<int>(catalog_.apps.size()) : 0);
+        moveList(key, installedRow + 1);
         if (key != '5') break;
-        if (!haveCatalog_) reloadStore();
-        else if (position_ == 0) {
-            if (newerVersion(catalog_.version, firmwareVersion()))
-                confirm("Обновить до " + catalog_.version + "?", Page::Store, [this] { update({}); });
-            else tell("Версия актуальна");
-        } else { offerId_ = catalog_.apps[position_ - 1].id; go(Page::Offer); }
+        if (position_ == installedRow) { completeRemoval(); go(Page::Installed); }
+        else if (!haveCatalog_) reloadStore();
+        else if (position_ == 0) go(Page::Versions);
+        else { offerId_ = catalog_.apps[position_ - 1].id; go(Page::Offer); }
+        break;
+    }
+    case Page::Versions: {
+        moveList(key, 1 + catalog_.history.size());
+        if (key != '5') break;
+        auto release = position_ == 0 ? catalog_.latest : catalog_.history[position_ - 1];
+        const auto running = firmwareVersion();
+        if (release.version == running) { tell("Версия установлена"); break; }
+        const bool newer = newerVersion(release.version, running);
+        auto question = (newer ? "Обновить до " : "Вернуть версию ") + release.version + "?";
+        confirm(std::move(question), Page::Versions, [this, release = std::move(release), newer] {
+            update(release, newer ? UpdatePolicy::UpgradeOnly : UpdatePolicy::AllowOlder);
+        });
+        break;
+    }
+    case Page::Installed:
+        moveList(key, settings_.installed.size());
+        if (key == '5' && !settings_.installed.empty())
+            removeApp(settings_.installed[position_], Page::Installed);
         break;
     case Page::Offer:
         if (key == '5') {
@@ -626,29 +674,60 @@ void System::reloadStore() {
     });
 }
 void System::install(const AppOffer &offer) {
-    if (installed(offer.id)) {
-        const auto selected = offer.id;
-        confirm("Убрать приложение из меню?", Page::Offer, [this, selected] {
-            auto next = settings_;
-            std::erase(next.installed, selected);
-            if (setSettings(std::move(next))) go(Page::Store);
-        });
-    } else if (settings_.installed.size() >= 32) tell("Меню заполнено");
+    if (installed(offer.id)) { removeApp(offer.id, Page::Offer); return; }
+    if (!completeRemoval()) return;
+    if (settings_.installed.size() >= 32) tell("Меню заполнено");
     else if (findApp(offer.id)) {
         auto next = settings_;
         next.installed.push_back(offer.id);
         if (setSettings(std::move(next))) { go(Page::Store); tell("Установлено"); }
-    } else if (newerVersion(catalog_.version, firmwareVersion())) {
-        const auto selected = offer.id;
-        confirm("Установить с обновлением?", Page::Offer, [this, selected] { update(selected); });
+    } else if (newerVersion(catalog_.latest.version, firmwareVersion())) {
+        confirm("Установить с обновлением?", Page::Offer, [this, selected = offer.id, release = catalog_.latest] {
+            update(release, UpdatePolicy::UpgradeOnly, selected);
+        });
     } else tell("Нет сборки приложения");
 }
-void System::update(std::string pending) {
+bool System::completeRemoval() {
+    if (settings_.pendingRemoval.empty()) return true;
+    if (!storage_.eraseAppData(settings_.pendingRemoval)) {
+        tell("Ошибка удаления данных");
+        return false;
+    }
+    auto next = settings_;
+    next.pendingRemoval.clear();
+    return setSettings(std::move(next));
+}
+void System::removeApp(const std::string &id, Page parent) {
+    confirm("Удалить приложение и его данные?", parent, [this, selected = id] {
+        if (busy_) { tell("Подождите"); return; }
+        if (!completeRemoval()) return;
+        auto next = settings_;
+        std::erase(next.installed, selected);
+        next.pendingRemoval = selected;
+        if (setSettings(std::move(next)) && completeRemoval()) tell("Удалено");
+    });
+}
+void System::factoryReset() {
+    if (busy_) { tell("Подождите"); return; }
+    if (!healthy_ || !storage_.requestFactoryReset(settings_.panel)) {
+        tell("Ошибка сброса");
+        return;
+    }
+    restart();
+}
+void System::restart() {
+    tell("Перезапуск");
+    redraw();
+    vTaskDelay(pdMS_TO_TICKS(350));
+    esp_restart();
+}
+void System::update(FirmwareRelease release, UpdatePolicy policy, std::string pending) {
     if (busy_) { tell("Подождите"); return; }
     if (!wifiConnected()) { tell("Подключите Wi-Fi"); return; }
+    if (!completeRemoval()) return;
     auto next = settings_;
     next.pendingApp = std::move(pending);
-    next.pendingVersion = catalog_.version;
+    next.pendingVersion = release.version;
     if (!setSettings(std::move(next))) return;
     auto clean = [this] {
         auto copy = settings_;
@@ -656,16 +735,13 @@ void System::update(std::string pending) {
         copy.pendingVersion.clear();
         setSettings(std::move(copy));
     };
-    if (!queue([this, release = catalog_] {
-        return downloadUpdate(release, [this](int percent) { progress_.store(percent); });
+    if (!queue([this, release = std::move(release), policy] {
+        return downloadUpdate(release, policy, [this](int percent) { progress_.store(percent); });
     }, [this, clean](Result &&result) {
         progress_.store(-1);
         if (!result.error.empty()) { clean(); tell(result.error); return; }
         ESP_LOGI(tag, "QUBIT OTA OK version=%s", settings_.pendingVersion.c_str());
-        tell("Перезапуск");
-        redraw();
-        vTaskDelay(pdMS_TO_TICKS(350));
-        esp_restart();
+        restart();
     })) clean();
     else {
         go(Page::Store);

@@ -18,6 +18,9 @@
 
 namespace qubit {
 namespace {
+// v1.0.1 cannot follow the signed asset URL to update again.
+constexpr char minimumOtaVersion[] = "1.0.2";
+constexpr size_t maxHistory = 16;
 constexpr char repoPath[] = "https://github.com/danilamn2012-arch/Qubit-matrix/releases/download/v";
 constexpr char catalogUrl[] = "https://raw.githubusercontent.com/danilamn2012-arch/Qubit-matrix/main/channel/stable.json";
 constexpr char agent[] = "QubitMatrix/1.0 (https://github.com/danilamn2012-arch/Qubit-matrix)";
@@ -207,6 +210,15 @@ std::array<int, 3> versionParts(const std::string &text) {
 bool hashSyntax(const std::string &hash) {
     return hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
+bool validRelease(const FirmwareRelease &release) {
+    const auto version = versionParts(release.version);
+    return version[0] >= 0 && version >= versionParts(minimumOtaVersion) &&
+           hashSyntax(release.sha256) && release.size >= 32768 && release.size <= 0x300000;
+}
+FirmwareRelease releaseFrom(const cJSON *item) {
+    const int size = number(item, "size");
+    return {field(item, "version"), field(item, "sha256"), static_cast<size_t>(std::max(0, size))};
+}
 } // namespace
 
 std::string origin(const std::string &url) {
@@ -319,17 +331,27 @@ Result readCatalog() {
     if (!result.error.empty()) return result;
     auto doc = parse(reply.body);
     auto *root = doc.get();
-    auto version = field(root, "version");
-    auto sha = field(root, "sha256");
-    int size = number(root, "size");
-    auto *apps = get(root, "apps");
-    if (number(root, "schema") != 1 || field(root, "target") != targetName ||
-        versionParts(version)[0] < 0 || !hashSyntax(sha) || size < 32768 || size > 0x300000 ||
-        !cJSON_IsArray(apps) || cJSON_GetArraySize(apps) > 32) {
+    const auto latest = releaseFrom(root);
+    const auto *apps = get(root, "apps");
+    const auto *history = get(root, "history");
+    if (number(root, "schema") != 1 || field(root, "target") != targetName || !validRelease(latest) ||
+        !cJSON_IsArray(apps) || cJSON_GetArraySize(apps) > 32 ||
+        (history && (!cJSON_IsArray(history) || cJSON_GetArraySize(history) > static_cast<int>(maxHistory)))) {
         result.error = "Неверный каталог";
         return result;
     }
-    result.catalog = {version, sha, static_cast<size_t>(size), {}};
+    result.catalog.latest = latest;
+    const cJSON *previous = nullptr;
+    auto last = latest.version;
+    if (history) cJSON_ArrayForEach(previous, history) {
+        auto release = releaseFrom(previous);
+        if (!validRelease(release) || !newerVersion(last, release.version)) {
+            result.error = "Неверный список версий";
+            return result;
+        }
+        last = release.version;
+        result.catalog.history.push_back(std::move(release));
+    }
     const cJSON *item = nullptr;
     cJSON_ArrayForEach(item, apps) {
         auto id = field(item, "id");
@@ -345,17 +367,20 @@ Result readCatalog() {
     }
     return result;
 }
-Result downloadUpdate(const Catalog &catalog, const std::function<void(int)> &progress) {
+Result downloadUpdate(const FirmwareRelease &release, UpdatePolicy policy,
+                      const std::function<void(int)> &progress) {
     Result result;
     result.error = onlineError();
     if (!result.error.empty()) return result;
     const auto *partition = esp_ota_get_next_update_partition(nullptr);
-    if (!partition || !newerVersion(catalog.version, firmwareVersion()) || catalog.size > partition->size) {
+    const auto running = firmwareVersion();
+    if (!partition || !validRelease(release) || release.version == running || release.size > partition->size ||
+        (policy == UpdatePolicy::UpgradeOnly && !newerVersion(release.version, running))) {
         result.error = "Версия несовместима";
         return result;
     }
     esp_ota_handle_t handle{};
-    if (esp_ota_begin(partition, catalog.size, &handle) != ESP_OK) {
+    if (esp_ota_begin(partition, release.size, &handle) != ESP_OK) {
         result.error = "Раздел недоступен";
         return result;
     }
@@ -364,13 +389,13 @@ Result downloadUpdate(const Catalog &catalog, const std::function<void(int)> &pr
     mbedtls_sha256_init(&digest);
     mbedtls_sha256_starts(&digest, 0);
     auto consume = [&](const char *bytes, size_t count) {
-        if (count > catalog.size - total || esp_ota_write(handle, bytes, count) != ESP_OK ||
+        if (count > release.size - total || esp_ota_write(handle, bytes, count) != ESP_OK ||
             mbedtls_sha256_update(&digest, reinterpret_cast<const unsigned char *>(bytes), count) != 0) return false;
         total += count;
-        progress(static_cast<int>(total * 100 / catalog.size));
+        progress(static_cast<int>(total * 100 / release.size));
         return true;
     };
-    auto transfer = http(std::string(repoPath) + catalog.version + "/QubitMatrix.bin", {}, {}, 0, consume);
+    auto transfer = http(std::string(repoPath) + release.version + "/QubitMatrix.bin", {}, {}, 0, consume);
     if (transfer.code == 302 || transfer.code == 301 || transfer.code == 307 || transfer.code == 308) {
         const auto &location = transfer.location;
         if (location.starts_with("https://release-assets.githubusercontent.com/") ||
@@ -383,14 +408,14 @@ Result downloadUpdate(const Catalog &catalog, const std::function<void(int)> &pr
     mbedtls_sha256_free(&digest);
     char hex[65]{};
     for (size_t i = 0; i < sizeof hash; ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
-    const bool checksumMatches = hashed && catalog.sha256 == hex;
-    if (!transfer.ok || transfer.code != 200 || total != catalog.size || !checksumMatches) {
+    const bool checksumMatches = hashed && release.sha256 == hex;
+    if (!transfer.ok || transfer.code != 200 || total != release.size || !checksumMatches) {
         esp_ota_abort(handle);
         ESP_LOGW("qubit-ota", "HTTP %d, %s, bytes %zu/%zu, write error %d, SHA-256 match %d",
-            transfer.code, esp_err_to_name(transfer.error), total, catalog.size, transfer.writeError, checksumMatches);
+            transfer.code, esp_err_to_name(transfer.error), total, release.size, transfer.writeError, checksumMatches);
         if (transfer.code > 0 && transfer.code != 200) result.error = "Обновление: HTTP " + std::to_string(transfer.code);
         else if (transfer.writeError) result.error = "Ошибка записи образа";
-        else if (!transfer.ok || total != catalog.size) result.error = "Загрузка прервана";
+        else if (!transfer.ok || total != release.size) result.error = "Загрузка прервана";
         else result.error = "Ошибка SHA-256";
         return result;
     }
@@ -401,7 +426,7 @@ Result downloadUpdate(const Catalog &catalog, const std::function<void(int)> &pr
     esp_app_desc_t description{};
     if (esp_ota_get_partition_description(partition, &description) != ESP_OK ||
         std::string_view(description.project_name, strnlen(description.project_name, sizeof description.project_name)) != "QubitMatrix" ||
-        std::string_view(description.version, strnlen(description.version, sizeof description.version)) != catalog.version ||
+        std::string_view(description.version, strnlen(description.version, sizeof description.version)) != release.version ||
         esp_ota_set_boot_partition(partition) != ESP_OK) {
         result.error = "Образ не подходит";
         return result;
